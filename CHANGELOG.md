@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.9.0
+  * Stop calling Zendesk's Incremental APIs, which Zendesk is closing to third-party apps between 2026-12-02 and 2027-01-19. Discovery and every stream now use the list endpoints Zendesk names as replacements.
+    * `tickets`: `/api/v2/tickets` with `include=metric_sets`, in place of `/api/v2/incremental/tickets/cursor.json`.
+    * `users`: `/api/v2/users`, in place of `/api/v2/incremental/users/cursor.json`.
+    * `user_identities`: `/api/v2/users` with `include=identities`, in place of `/api/v2/incremental/users/cursor.json`.
+    * `organizations`: `/api/v2/organizations`, in place of `/api/v2/incremental/organizations`.
+    * `ticket_metric_events`: `/api/v2/tickets/{id}.json` with `include=metric_events` for each changed ticket, in place of `/api/v2/incremental/ticket_metric_events`.
+    * `articles`: `/api/v2/help_center/articles`, in place of `/api/v2/help_center/incremental/articles`.
+    * Discovery no longer calls an incremental endpoint or the Search API.
+  * These streams read newest first by `updated_at` with cursor pagination and stop at the bookmark. The bookmark moves only when a stream finishes. An interrupted run resumes without emitting the same records again.
+  * A 429 response without a `Retry-After` header now waits 60 seconds instead of failing.
+
 ## 1.7.5
   * Added support for backoff and retry for error 409 [#107](https://github.com/singer-io/tap-zendesk/pull/107)
   * Code Formatting [#107](https://github.com/singer-io/tap-zendesk/pull/107)

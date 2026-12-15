@@ -19,6 +19,7 @@ SINGLE_RESPONSE = {
     'meta': {'has_more': False}
 }
 
+USERS_STATE = {'bookmarks': {'users': {'updated_at': '2021-10-30T00:00:00Z'}}}
 START_TIME = datetime.datetime.strptime("2021-10-30T00:00:00Z", "%Y-%m-%dT%H:%M:%SZ")
 def mocked_get(*args, **kwargs):
     fake_response = requests.models.Response()
@@ -110,20 +111,6 @@ class TestRequestTimeoutBackoff(unittest.TestCase):
 
         # Verify the request call total 4 times(2 time retry call, 2 time 200 call)
         self.assertEqual(mock_get.call_count, 4)
-        
-    @patch('requests.get', side_effect=5*[requests.exceptions.Timeout])
-    def test_get_incremental_export_handles_timeout_error(self, mock_get, mock_sleep):
-        """We mock request method to raise a `Timeout` and expect the tap to retry this up to 5 times,
-        """
-
-        try:
-            responses = [response for response in http.get_incremental_export(url='some_url',access_token='some_token', 
-                                                                              request_timeout=REQUEST_TIMEOUT, start_time= datetime.datetime.utcnow())]
-        except requests.exceptions.Timeout as e:
-            pass
-
-        # Verify the request retry 5 times on timeout 
-        self.assertEqual(mock_get.call_count, 5)
         
     @patch('requests.get')
     def test_cursor_based_stream_timeout_error_without_parameter(self, mock_get, mock_sleep):
@@ -229,14 +216,13 @@ class TestRequestTimeoutBackoff(unittest.TestCase):
         # Verify the request retry 5 times on timeout 
         self.assertEqual(mock_get.call_count, 5)
     @patch('requests.get')
-    def test_cursor_based_export_stream_timeout_error_without_parameter(self, mock_get, mock_sleep):
+    def test_recently_updated_stream_timeout_error_without_parameter(self, mock_get, mock_sleep):
         """We mock request method to raise a `Timeout` and expect the tap to retry this up to 5 times when `request_timeout` does not passed,
         """
         mock_get.side_effect = requests.exceptions.Timeout
-        cursor_based_export_stream = streams.CursorBasedExportStream(config={'subdomain': '34', 'access_token': 'df'})
-        cursor_based_export_stream.endpoint = 'https://{}'
+        cursor_based_export_stream = streams.Users(config={'subdomain': '34', 'access_token': 'df'})
         try:
-            responses = list(cursor_based_export_stream.get_objects(datetime.datetime.utcnow()))
+            responses = list(cursor_based_export_stream.changed_records(USERS_STATE))
         except requests.exceptions.Timeout as e:
             pass
 
@@ -244,14 +230,13 @@ class TestRequestTimeoutBackoff(unittest.TestCase):
         self.assertEqual(mock_get.call_count, 5)
 
     @patch('requests.get')
-    def test_cursor_based_export_stream_timeout_error_with_zero_str_value(self, mock_get, mock_sleep):
+    def test_recently_updated_stream_timeout_error_with_zero_str_value(self, mock_get, mock_sleep):
         """We mock request method to raise a `Timeout` and expect the tap to retry this up to 5 times when stiring "0" value of `request_timeout` passed,
         """
         mock_get.side_effect = requests.exceptions.Timeout
-        cursor_based_export_stream = streams.CursorBasedExportStream(config={'subdomain': '34', 'access_token': 'df', 'request_timeout': '0'})
-        cursor_based_export_stream.endpoint = 'https://{}'
+        cursor_based_export_stream = streams.Users(config={'subdomain': '34', 'access_token': 'df', 'request_timeout': '0'})
         try:
-            responses = list(cursor_based_export_stream.get_objects(datetime.datetime.utcnow()))
+            responses = list(cursor_based_export_stream.changed_records(USERS_STATE))
         except requests.exceptions.Timeout as e:
             pass
 
@@ -259,14 +244,13 @@ class TestRequestTimeoutBackoff(unittest.TestCase):
         self.assertEqual(mock_get.call_count, 5)
 
     @patch('requests.get')
-    def test_cursor_based_export_stream_timeout_error_with_zero_int_value(self, mock_get, mock_sleep):
+    def test_recently_updated_stream_timeout_error_with_zero_int_value(self, mock_get, mock_sleep):
         """We mock request method to raise a `Timeout` and expect the tap to retry this up to 5 times when int 0 value of `request_timeout` passed,
         """
         mock_get.side_effect = requests.exceptions.Timeout
-        cursor_based_export_stream = streams.CursorBasedExportStream(config={'subdomain': '34', 'access_token': 'df', 'request_timeout': 0})
-        cursor_based_export_stream.endpoint = 'https://{}'
+        cursor_based_export_stream = streams.Users(config={'subdomain': '34', 'access_token': 'df', 'request_timeout': 0})
         try:
-            responses = list(cursor_based_export_stream.get_objects(datetime.datetime.utcnow()))
+            responses = list(cursor_based_export_stream.changed_records(USERS_STATE))
         except requests.exceptions.Timeout as e:
             pass
 
@@ -274,14 +258,13 @@ class TestRequestTimeoutBackoff(unittest.TestCase):
         self.assertEqual(mock_get.call_count, 5)
     
     @patch('requests.get')
-    def test_cursor_based_export_stream_timeout_error_with_empty_value(self, mock_get, mock_sleep):
+    def test_recently_updated_stream_timeout_error_with_empty_value(self, mock_get, mock_sleep):
         """We mock request method to raise a `Timeout` and expect the tap to retry this up to 5 times when empty value of `request_timeout` passed,
         """
         mock_get.side_effect = requests.exceptions.Timeout
-        cursor_based_export_stream = streams.CursorBasedExportStream(config={'subdomain': '34', 'access_token': 'df', 'request_timeout': ''})
-        cursor_based_export_stream.endpoint = 'https://{}'
+        cursor_based_export_stream = streams.Users(config={'subdomain': '34', 'access_token': 'df', 'request_timeout': ''})
         try:
-            responses = list(cursor_based_export_stream.get_objects(datetime.datetime.utcnow()))
+            responses = list(cursor_based_export_stream.changed_records(USERS_STATE))
         except requests.exceptions.Timeout as e:
             pass
 
@@ -289,14 +272,13 @@ class TestRequestTimeoutBackoff(unittest.TestCase):
         self.assertEqual(mock_get.call_count, 5)
     
     @patch('requests.get')
-    def test_cursor_based_export_stream_timeout_error_with_str_value(self, mock_get, mock_sleep):
+    def test_recently_updated_stream_timeout_error_with_str_value(self, mock_get, mock_sleep):
         """We mock request method to raise a `Timeout` and expect the tap to retry this up to 5 times when string value of `request_timeout` passed,
         """
         mock_get.side_effect = requests.exceptions.Timeout
-        cursor_based_export_stream = streams.CursorBasedExportStream(config={'subdomain': '34', 'access_token': 'df', 'request_timeout': REQUEST_TIMEOUT_STR})
-        cursor_based_export_stream.endpoint = 'https://{}'
+        cursor_based_export_stream = streams.Users(config={'subdomain': '34', 'access_token': 'df', 'request_timeout': REQUEST_TIMEOUT_STR})
         try:
-            responses = list(cursor_based_export_stream.get_objects(datetime.datetime.utcnow()))
+            responses = list(cursor_based_export_stream.changed_records(USERS_STATE))
         except requests.exceptions.Timeout as e:
             pass
 
@@ -304,14 +286,13 @@ class TestRequestTimeoutBackoff(unittest.TestCase):
         self.assertEqual(mock_get.call_count, 5)
         
     @patch('requests.get')
-    def test_cursor_based_export_stream_timeout_error_with_int_value(self, mock_get, mock_sleep):
+    def test_recently_updated_stream_timeout_error_with_int_value(self, mock_get, mock_sleep):
         """We mock request method to raise a `Timeout` and expect the tap to retry this up to 5 times when int value of `request_timeout` passed,
         """
         mock_get.side_effect = requests.exceptions.Timeout
-        cursor_based_export_stream = streams.CursorBasedExportStream(config={'subdomain': '34', 'access_token': 'df', 'request_timeout': REQUEST_TIMEOUT})
-        cursor_based_export_stream.endpoint = 'https://{}'
+        cursor_based_export_stream = streams.Users(config={'subdomain': '34', 'access_token': 'df', 'request_timeout': REQUEST_TIMEOUT})
         try:
-            responses = list(cursor_based_export_stream.get_objects(datetime.datetime.utcnow()))
+            responses = list(cursor_based_export_stream.changed_records(USERS_STATE))
         except requests.exceptions.Timeout as e:
             pass
 
@@ -319,14 +300,13 @@ class TestRequestTimeoutBackoff(unittest.TestCase):
         self.assertEqual(mock_get.call_count, 5)
         
     @patch('requests.get')
-    def test_cursor_based_export_stream_timeout_error_with_float_value(self, mock_get, mock_sleep):
+    def test_recently_updated_stream_timeout_error_with_float_value(self, mock_get, mock_sleep):
         """We mock request method to raise a `Timeout` and expect the tap to retry this up to 5 times when float value of `request_timeout` passed,
         """
         mock_get.side_effect = requests.exceptions.Timeout
-        cursor_based_export_stream = streams.CursorBasedExportStream(config={'subdomain': '34', 'access_token': 'df', 'request_timeout': REQUEST_TIMEOUT_FLOAT})
-        cursor_based_export_stream.endpoint = 'https://{}'
+        cursor_based_export_stream = streams.Users(config={'subdomain': '34', 'access_token': 'df', 'request_timeout': REQUEST_TIMEOUT_FLOAT})
         try:
-            responses = list(cursor_based_export_stream.get_objects(datetime.datetime.utcnow()))
+            responses = list(cursor_based_export_stream.changed_records(USERS_STATE))
         except requests.exceptions.Timeout as e:
             pass
 

@@ -8,14 +8,30 @@ def _selected(stream_id):
     return s
 
 
-@patch('tap_zendesk.streams.CursorBasedExportStream.get_objects')
-def test_tickets_get_objects_sideloads_metric_sets(mock_super):
-    mock_super.return_value = iter([])
+@patch('tap_zendesk.streams.http.get_cursor_based')
+def test_tickets_get_objects_sideloads_metric_sets(mock_get_cursor_based):
+    """List Tickets returns metric sets as one top-level array per page; each is matched to its ticket."""
+    mock_get_cursor_based.return_value = iter([{
+        'tickets': [
+            {'id': 1, 'updated_at': '2026-02-02T00:00:00Z', 'generated_timestamp': 1769990400},
+            {'id': 2, 'updated_at': '2026-02-01T00:00:00Z'},
+        ],
+        'metric_sets': [{'ticket_id': 2, 'id': 22}, {'ticket_id': 1, 'id': 11}],
+        'meta': {'has_more': False},
+    }])
     stream = Tickets(client=None, config={'subdomain': 'acme', 'access_token': 'tok', 'start_date': '2026-01-01T00:00:00Z'})
+    state = {'bookmarks': {'tickets': {'generated_timestamp': '2026-01-01T00:00:00Z'}}}
 
-    list(stream.get_objects(1700000000))
+    tickets = list(stream.get_objects(state))
 
-    assert mock_super.call_args.kwargs.get('params') == {'include': 'metric_sets'}
+    sent = mock_get_cursor_based.call_args.kwargs['params']
+    assert sent['include'] == 'metric_sets'
+    assert sent['sort'] == '-updated_at'
+    assert mock_get_cursor_based.call_args.args[0] == 'https://acme.zendesk.com/api/v2/tickets'
+    assert [t['metric_set']['id'] for t in tickets] == [11, 22]
+    # generated_timestamp stays on every record; filled from updated_at when Zendesk leaves it out.
+    assert tickets[0]['generated_timestamp'] == 1769990400
+    assert tickets[1]['generated_timestamp'] == 1769904000
 
 
 @patch('tap_zendesk.streams.TicketComments')

@@ -147,30 +147,179 @@ class CursorBasedStream(Stream):
         for page in http.get_cursor_based(url, self.config['access_token'], self.request_timeout, **kwargs):
             yield from page[self.item_key]
 
-class CursorBasedExportStream(Stream):
+def parse_updated_at(record):
+    value = record.get('updated_at')
+    return utils.strptime_with_tz(value) if value else None
+
+
+class _ChangedRecordsRun():
+    """Bookkeeping for one pass of RecentlyUpdatedStream.changed_records."""
+    def __init__(self, bookmark):
+        self.bookmark = bookmark
+        self.started_at = datetime.datetime.now(pytz.UTC)
+        self.newest_seen = None
+        self.sorted_newest_first = True
+
+    def window_end(self):
+        """The newest point this run is sure to have covered.
+
+        Anything updated after the run began has an updated_at later than
+        this value, so the next run reads it."""
+        if self.newest_seen is None:
+            return None
+        return min(self.newest_seen, self.started_at)
+
+
+class RecentlyUpdatedStream(Stream):
+    """
+    Reads a plain list endpoint newest-first by updated_at, using cursor
+    pagination, and stops at the first record older than the bookmark.
+
+    Zendesk ended Incremental API access for third-party apps, so the tap
+    keeps incremental behaviour on its own side:
+
+    * The bookmark moves only when a run finishes. It moves to the newest
+      updated_at the run saw, capped at the time the run started.
+    * While a run is in progress, `resume_newest` and `resume_oldest` in the
+      stream's bookmark record which updated_at range it already emitted. A
+      restarted run skips that range instead of emitting it again.
+    * If Zendesk refuses the sort, or returns records out of order, the run
+      reads every record and filters by the bookmark instead.
+    """
     endpoint = None
     item_key = None
+    sort_params = {'sort': '-updated_at'}
+    list_params = {}
 
-    def check_access(self):
-        url = self.endpoint.format(self.config['subdomain'])
-        # utils.strptime_with_tz tolerates both "...Z" and "....000Z" — strict
-        # strptime crashed discover when callers passed millisecond precision.
-        start_time = int(utils.strptime_with_tz(self.config['start_date']).timestamp())
-        HEADERS['Authorization'] = 'Bearer {}'.format(self.config["access_token"])
-        http.call_api(url, self.request_timeout, params={'start_time': start_time, 'per_page': 1}, headers=HEADERS)
+    def __init__(self, client=None, config=None):
+        super().__init__(client, config)
+        self._run = None
 
-    def get_objects(self, start_time, params=None):
-        '''
-        Retrieve objects from the incremental exports endpoint using cursor based pagination.
-        Optional `params` are forwarded to the HTTP layer (e.g. include= sideloads).
-        '''
+    def _stream_state(self, state):
+        return state.setdefault('bookmarks', {}).setdefault(self.name, {})
+
+    def _pages(self, run, params):
         url = self.endpoint.format(self.config['subdomain'])
-        for page in http.get_incremental_export(
-            url, self.config['access_token'], self.request_timeout, start_time, params=params,
-        ):
-            if "error" in page and self.item_key not in page:
-                raise Exception("Error: "+page.get("error",{}).get("message","Error found in the account."))
-            yield from page[self.item_key]
+        merged = dict(self.list_params, **(params or {}))
+        try:
+            pages = http.get_cursor_based(url, self.config['access_token'], self.request_timeout,
+                                          params=dict(merged, **self.sort_params))
+            first_page = next(pages)
+        except http.ZendeskBadRequestError as e:
+            LOGGER.warning("%s: Zendesk refused sorting by updated_at (%s). "
+                           "Reading every record and filtering by the bookmark instead.", self.name, e)
+            run.sorted_newest_first = False
+            pages = http.get_cursor_based(url, self.config['access_token'], self.request_timeout,
+                                          params=merged)
+            first_page = next(pages)
+        yield first_page
+        yield from pages
+
+    def _stop_trusting_sort(self, state, run, reason):
+        if run.sorted_newest_first:
+            LOGGER.warning("%s: %s. Reading every remaining record and filtering by the bookmark instead.",
+                           self.name, reason)
+        run.sorted_newest_first = False
+        stream_state = self._stream_state(state)
+        stream_state.pop('resume_newest', None)
+        stream_state.pop('resume_oldest', None)
+
+    def changed_records(self, state, params=None):
+        """Yields (record, page) for each record updated at or after the bookmark.
+
+        `page` is the response the record came from, for reading sideloads."""
+        bookmark = self.get_bookmark(state)
+        run = self._run = _ChangedRecordsRun(bookmark)
+        stream_state = self._stream_state(state)
+        skip_newest = stream_state.get('resume_newest')
+        skip_oldest = stream_state.get('resume_oldest')
+        if skip_newest and skip_oldest:
+            skip_newest = utils.strptime_with_tz(skip_newest)
+            skip_oldest = utils.strptime_with_tz(skip_oldest)
+            LOGGER.info("%s: Resuming an interrupted run. Skipping records updated between %s and %s.",
+                        self.name, utils.strftime(skip_oldest), utils.strftime(skip_newest))
+        else:
+            skip_newest = skip_oldest = None
+
+        previous = None
+        for page in self._pages(run, params):
+            records = page.get(self.item_key) or []
+            if run.sorted_newest_first:
+                # Check the whole page before trusting it to stop early, so a
+                # server that ignores the sort can't end the run too soon.
+                stamps = [previous] + [parse_updated_at(r) for r in records]
+                stamps = [t for t in stamps if t is not None]
+                if any(newer > older for older, newer in zip(stamps, stamps[1:])):
+                    self._stop_trusting_sort(state, run, "Zendesk returned records out of updated_at order")
+                    skip_newest = skip_oldest = None
+                elif stamps:
+                    previous = stamps[-1]
+
+            for record in records:
+                updated_at = parse_updated_at(record)
+                if updated_at is None:
+                    yield record, page
+                    continue
+
+                if updated_at < bookmark:
+                    if run.sorted_newest_first:
+                        return
+                    continue
+
+                if run.newest_seen is None or updated_at > run.newest_seen:
+                    run.newest_seen = updated_at
+
+                if skip_newest is not None and skip_oldest < updated_at <= skip_newest:
+                    continue
+
+                yield record, page
+
+    def mark_done(self, state, record):
+        """Records that `record` and everything newer in this run were emitted."""
+        run = self._run
+        updated_at = parse_updated_at(record)
+        if run is None or not run.sorted_newest_first or updated_at is None:
+            return
+        stream_state = self._stream_state(state)
+        stream_state['resume_newest'] = utils.strftime(run.window_end())
+        stream_state['resume_oldest'] = utils.strftime(updated_at)
+
+    def finish(self, state):
+        """Moves the bookmark once every changed record was emitted."""
+        run = self._run
+        self._run = None
+        stream_state = self._stream_state(state)
+        stream_state.pop('resume_newest', None)
+        stream_state.pop('resume_oldest', None)
+        if run is None:
+            return
+        window_end = run.window_end()
+        if window_end is not None and window_end > run.bookmark:
+            singer.write_bookmark(state, self.name, self.replication_key, utils.strftime(window_end))
+
+    def sync(self, state):
+        for record, _ in self.changed_records(state):
+            yield (self.stream, record)
+            self.mark_done(state, record)
+            yield (CHECKPOINT_SENTINEL, None)
+        self.finish(state)
+
+
+def fetch_in_order(items, fetch, workers):
+    """Yields (item, fetch(item)) in input order while up to `workers` fetches run ahead."""
+    executor = ThreadPoolExecutor(max_workers=max(1, workers))  # pylint: disable=consider-using-with
+    try:
+        in_flight = deque()
+        for item in items:
+            in_flight.append((item, executor.submit(fetch, item)))
+            if len(in_flight) >= workers:
+                done_item, future = in_flight.popleft()
+                yield done_item, future.result()
+        while in_flight:
+            done_item, future = in_flight.popleft()
+            yield done_item, future.result()
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
 
 
 def raise_or_log_zenpy_apiexception(schema, stream, e):
@@ -197,7 +346,7 @@ def raise_or_log_zenpy_apiexception(schema, stream, e):
         raise e
 
 
-class Organizations(Stream):
+class Organizations(RecentlyUpdatedStream):
     name = "organizations"
     replication_method = "INCREMENTAL"
     replication_key = "updated_at"
@@ -219,28 +368,13 @@ class Organizations(Stream):
 
         return schema
 
-    def sync(self, state):
-        bookmark = self.get_bookmark(state)
-        organizations = self.client.organizations.incremental(start_time=bookmark)
-        for organization in organizations:
-            self.update_bookmark(state, organization.updated_at)
-            yield (self.stream, organization)
 
-    def check_access(self):
-        '''
-        Check whether the permission was given to access stream resources or not.
-        '''
-        # Convert datetime object to standard format with timezone. Used utcnow to reduce API call burden at discovery time.
-        # Because API will return records from now which will be very less
-        start_time = datetime.datetime.utcnow().strftime(START_DATE_FORMAT)
-        self.client.organizations.incremental(start_time=start_time)
-
-class Users(CursorBasedExportStream):
+class Users(RecentlyUpdatedStream):
     name = "users"
     replication_method = "INCREMENTAL"
     replication_key = "updated_at"
     item_key = "users"
-    endpoint = "https://{}.zendesk.com/api/v2/incremental/users/cursor.json"
+    endpoint = "https://{}.zendesk.com/api/v2/users"
 
     def _add_custom_fields(self, schema):
         try:
@@ -253,45 +387,35 @@ class Users(CursorBasedExportStream):
 
         return schema
 
-    def sync(self, state):
-        bookmark = self.get_bookmark(state)
-        epoch_bookmark = int(bookmark.timestamp())
-        users = self.get_objects(epoch_bookmark)
 
-        for user in users:
-            self.update_bookmark(state, user["updated_at"])
-            yield (self.stream, user)
-
-        #singer.write_state(state)
-
-
-    def check_access(self):
-        '''
-        Check whether the permission was given to access stream resources or not.
-        '''
-        # Convert datetime object to standard format with timezone. Used utcnow to reduce API call burden at discovery time.
-        # Because API will return records from now which will be very less
-        start_time = datetime.datetime.utcnow().strftime(START_DATE_FORMAT)
-        self.client.search("", updated_after=start_time, updated_before='2000-01-02T00:00:00Z', type="user")
-
-
-class Tickets(CursorBasedExportStream):
+class Tickets(RecentlyUpdatedStream):
     name = "tickets"
     replication_method = "INCREMENTAL"
     replication_key = "generated_timestamp"
     item_key = "tickets"
-    endpoint = "https://{}.zendesk.com/api/v2/incremental/tickets/cursor.json"
+    endpoint = "https://{}.zendesk.com/api/v2/tickets"
+    list_params = {'include': 'metric_sets'}
 
-    def get_objects(self, start_time, params=None):
-        merged = {'include': 'metric_sets'}
-        if params:
-            merged.update(params)
-        return super().get_objects(start_time, params=merged)
+    def get_objects(self, state):
+        """Changed tickets, newest first, each with its sideloaded metric set attached.
+
+        The List Tickets endpoint sideloads metric sets as one top-level
+        `metric_sets` array per page, so they are matched back by ticket_id."""
+        metric_sets = {}
+        current_page = None
+        for ticket, page in self.changed_records(state):
+            if page is not current_page:
+                current_page = page
+                metric_sets = {m.get('ticket_id'): m for m in page.get('metric_sets') or []}
+            if 'metric_set' not in ticket and ticket.get('id') in metric_sets:
+                ticket['metric_set'] = metric_sets[ticket['id']]
+            if ticket.get('generated_timestamp') is None and parse_updated_at(ticket):
+                ticket['generated_timestamp'] = int(parse_updated_at(ticket).timestamp())
+            yield ticket
 
     def sync(self, state): #pylint: disable=too-many-statements
 
-        bookmark = self.get_bookmark(state)
-        tickets = self.get_objects(bookmark)
+        tickets = self.get_objects(state)
 
         audits_stream = TicketAudits(self.client, self.config)
         metrics_stream = TicketMetrics(self.client, self.config)
@@ -344,9 +468,6 @@ class Tickets(CursorBasedExportStream):
 
         def emit_ticket(ticket, audits, comments):
             zendesk_metrics.capture('ticket')
-            generated_timestamp_dt = datetime.datetime.utcfromtimestamp(
-                ticket.get('generated_timestamp')
-            ).replace(tzinfo=pytz.UTC)
             ticket.pop('fields', None)
             metric_set = ticket.pop('metric_set', None)
             yield (self.stream, ticket)
@@ -364,9 +485,9 @@ class Tickets(CursorBasedExportStream):
                 # process_records mutates state and must run main-thread only
                 yield from comments_stream.process_records(ticket['id'], comments, state)
 
-            # Bookmark advances after all sub-streams for this ticket have
-            # been emitted; the sentinel that follows is a safe commit point.
-            self.update_bookmark(state, utils.strftime(generated_timestamp_dt))
+            # The resume point moves after all sub-streams for this ticket
+            # have been emitted; the sentinel that follows is a safe commit point.
+            self.mark_done(state, ticket)
             yield (CHECKPOINT_SENTINEL, None)
 
         if not any_sub_selected:
@@ -374,6 +495,7 @@ class Tickets(CursorBasedExportStream):
                 yield from emit_ticket(ticket, None, None)
             emit_sub_stream_metrics(audits_stream)
             emit_sub_stream_metrics(comments_stream)
+            self.finish(state)
             return
 
         # Prime starting_state once up-front so the comment-bookmark
@@ -420,16 +542,7 @@ class Tickets(CursorBasedExportStream):
 
         emit_sub_stream_metrics(audits_stream)
         emit_sub_stream_metrics(comments_stream)
-
-    def check_access(self):
-        '''
-        Check whether the permission was given to access stream resources or not.
-        '''
-        url = self.endpoint.format(self.config['subdomain'])
-        start_time = int(utils.strptime_with_tz(self.config['start_date']).timestamp())
-        HEADERS['Authorization'] = 'Bearer {}'.format(self.config["access_token"])
-
-        http.call_api(url, self.request_timeout, params={'start_time': start_time, 'per_page': 1}, headers=HEADERS)
+        self.finish(state)
 
 
 class TicketAudits(Stream):
