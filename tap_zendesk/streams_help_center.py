@@ -1,38 +1,26 @@
 import singer
-from singer import utils
-from tap_zendesk.streams import Stream
+from tap_zendesk.streams import Stream, RecentlyUpdatedStream
+from tap_zendesk.sync import CHECKPOINT_SENTINEL
 from tap_zendesk import http
 from tap_zendesk import metrics as zendesk_metrics
 
 LOGGER = singer.get_logger()
 
 
-class Articles(Stream):
+class Articles(RecentlyUpdatedStream):
     name = "articles"
     replication_method = "INCREMENTAL"
     replication_key = "updated_at"
-    endpoint = 'https://{}.zendesk.com/api/v2/help_center/incremental/articles'
+    endpoint = 'https://{}.zendesk.com/api/v2/help_center/articles'
     item_key = 'articles'
-
-    def get_objects(self, start_time):
-        url = self.endpoint.format(self.config['subdomain'])
-        params = {'start_time': start_time}
-        if not isinstance(start_time, int):
-            params = {'start_time': int(start_time.timestamp())}
-        pages = http.get_offset_based(url, self.config['access_token'], self.request_timeout, params=params)
-        for page in pages:
-            yield from page.get(self.item_key, [])
+    sort_params = {'sort_by': 'updated_at', 'sort_order': 'desc'}
 
     def sync(self, state):
-        bookmark = self.get_bookmark(state)
-        epoch_bookmark = int(bookmark.timestamp())
-
         attachments_stream = ArticleAttachments(self.client, self.config)
         comments_stream = ArticleComments(self.client, self.config)
         votes_stream = ArticleVotes(self.client, self.config)
 
-        for article in self.get_objects(epoch_bookmark):
-            self.update_bookmark(state, article['updated_at'])
+        for article, _ in self.changed_records(state):
             yield (self.stream, article)
 
             article_id = article['id']
@@ -58,6 +46,11 @@ class Articles(Stream):
                 except http.ZendeskNotFoundError:
                     LOGGER.warning("Unable to retrieve votes for article (ID: %s), not found", article_id)
 
+            self.mark_done(state, article)
+            yield (CHECKPOINT_SENTINEL, None)
+
+        self.finish(state)
+
     def check_access(self):
         url = self.endpoint.format(self.config['subdomain'])
         headers = {
@@ -66,7 +59,7 @@ class Articles(Stream):
             'Authorization': 'Bearer {}'.format(self.config['access_token']),
         }
         try:
-            http.call_api(url, self.request_timeout, params={'start_time': 0}, headers=headers)
+            http.call_api(url, self.request_timeout, params={'per_page': 1}, headers=headers)
         except http.ZendeskForbiddenError:
             raise
         except http.ZendeskNotFoundError:

@@ -1,7 +1,10 @@
-import datetime
 import singer
 from singer import utils
-from tap_zendesk.streams import Stream, CursorBasedStream, CursorBasedExportStream, START_DATE_FORMAT, HEADERS
+from tap_zendesk.streams import (
+    Stream, CursorBasedStream, RecentlyUpdatedStream, HEADERS,
+    DEFAULT_SUBSTREAM_WORKERS, fetch_in_order,
+)
+from tap_zendesk.sync import CHECKPOINT_SENTINEL
 from tap_zendesk import http
 
 LOGGER = singer.get_logger()
@@ -172,21 +175,68 @@ class TicketActivities(CursorBasedStream):
                 yield (self.stream, activity)
 
 
-class TicketMetricEvents(CursorBasedExportStream):
+class TicketMetricEvents(RecentlyUpdatedStream):
+    """
+    Metric events for each ticket updated since the bookmark.
+
+    Zendesk replaced the incremental ticket_metric_events export with the
+    `metric_events` sideload on the Tickets API. Zendesk documents that
+    sideload for a single ticket, so the stream lists changed tickets and
+    reads each one with include=metric_events.
+    """
     name = "ticket_metric_events"
     replication_method = "INCREMENTAL"
     replication_key = "time"
-    item_key = "ticket_metric_events"
-    endpoint = "https://{}.zendesk.com/api/v2/incremental/ticket_metric_events"
+    item_key = "tickets"
+    endpoint = "https://{}.zendesk.com/api/v2/tickets"
+    ticket_endpoint = "https://{}.zendesk.com/api/v2/tickets/{}.json"
+
+    def __init__(self, client=None, config=None):
+        super().__init__(client, config)
+        self._warned_missing_sideload = False
+
+    def fetch_events(self, ticket_id):
+        """HTTP-only; threadsafe."""
+        url = self.ticket_endpoint.format(self.config['subdomain'], ticket_id)
+        headers = {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'Authorization': 'Bearer {}'.format(self.config['access_token']),
+        }
+        try:
+            response = http.call_api(url, self.request_timeout, params={'include': 'metric_events'}, headers=headers)
+        except http.ZendeskNotFoundError:
+            LOGGER.warning("Unable to retrieve metric events for ticket (ID: %s), record not found", ticket_id)
+            return []
+        body = response.json()
+        if 'metric_events' not in body:
+            if not self._warned_missing_sideload:
+                self._warned_missing_sideload = True
+                LOGGER.warning("ticket_metric_events: Zendesk returned no metric_events sideload for ticket %s",
+                               ticket_id)
+            return []
+        sideload = body.get('metric_events') or {}
+        # The sideload groups events by metric name; accept a flat list too.
+        groups = sideload.values() if isinstance(sideload, dict) else [sideload]
+        events = []
+        for group in groups:
+            for event in group or []:
+                event.setdefault('ticket_id', ticket_id)
+                events.append(event)
+        return events
 
     def sync(self, state):
         bookmark = self.get_bookmark(state)
-        epoch_bookmark = int(bookmark.timestamp())
-        events = self.get_objects(epoch_bookmark)
-        for event in events:
-            if event.get('time'):
-                self.update_bookmark(state, event['time'])
-            yield (self.stream, event)
+        workers = max(1, int(self.config.get('substream_workers') or DEFAULT_SUBSTREAM_WORKERS))
+        changed_tickets = (ticket for ticket, _ in self.changed_records(state))
+        for ticket, events in fetch_in_order(changed_tickets, lambda t: self.fetch_events(t['id']), workers):
+            for event in events:
+                if event.get('time') and utils.strptime_with_tz(event['time']) < bookmark:
+                    continue
+                yield (self.stream, event)
+            self.mark_done(state, ticket)
+            yield (CHECKPOINT_SENTINEL, None)
+        self.finish(state)
 
 
 class TicketSkips(CursorBasedStream):
@@ -233,56 +283,26 @@ class UserFields(CursorBasedStream):
             yield (self.stream, field)
 
 
-class UserIdentities(Stream):
+class UserIdentities(RecentlyUpdatedStream):
+    """Identities of each user updated since the bookmark, from the List Users identities sideload."""
     name = "user_identities"
     replication_method = "INCREMENTAL"
     replication_key = "updated_at"
-    item_key = "identities"
-    endpoint = "https://{}.zendesk.com/api/v2/incremental/users/cursor.json"
-
-    def get_objects(self, start_time):
-        url = self.endpoint.format(self.config['subdomain'])
-        headers = {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json',
-            'Authorization': 'Bearer {}'.format(self.config['access_token']),
-        }
-        params = {'start_time': start_time, 'include': 'identities'}
-        if not isinstance(start_time, int):
-            params['start_time'] = int(start_time.timestamp())
-
-        response = http.call_api(url, self.request_timeout, params=params, headers=headers)
-        response_json = response.json()
-        yield from response_json.get(self.item_key, [])
-
-        end_of_stream = response_json.get('end_of_stream')
-        while not end_of_stream:
-            cursor = response_json['after_cursor']
-            params = {'cursor': cursor, 'include': 'identities'}
-            response = http.call_api(url, self.request_timeout, params=params, headers=headers)
-            response_json = response.json()
-            yield from response_json.get(self.item_key, [])
-            end_of_stream = response_json.get('end_of_stream')
+    item_key = "users"
+    endpoint = "https://{}.zendesk.com/api/v2/users"
+    list_params = {'include': 'identities'}
 
     def sync(self, state):
-        bookmark = self.get_bookmark(state)
-        epoch_bookmark = int(bookmark.timestamp())
-        identities = self.get_objects(epoch_bookmark)
-        for identity in identities:
-            self.update_bookmark(state, identity['updated_at'])
-            yield (self.stream, identity)
-
-    def check_access(self):
-        start_time = int(datetime.datetime.utcnow().timestamp())
-        url = self.endpoint.format(self.config['subdomain'])
-        headers = {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json',
-            'Authorization': 'Bearer {}'.format(self.config['access_token']),
-        }
-        try:
-            http.call_api(url, self.request_timeout, params={'start_time': start_time, 'per_page': 1, 'include': 'identities'}, headers=headers)
-        except http.ZendeskForbiddenError:
-            raise
-        except http.ZendeskNotFoundError:
-            pass
+        identities_by_user = {}
+        current_page = None
+        for user, page in self.changed_records(state):
+            if page is not current_page:
+                current_page = page
+                identities_by_user = {}
+                for identity in page.get('identities') or []:
+                    identities_by_user.setdefault(identity.get('user_id'), []).append(identity)
+            for identity in identities_by_user.get(user.get('id'), []):
+                yield (self.stream, identity)
+            self.mark_done(state, user)
+            yield (CHECKPOINT_SENTINEL, None)
+        self.finish(state)

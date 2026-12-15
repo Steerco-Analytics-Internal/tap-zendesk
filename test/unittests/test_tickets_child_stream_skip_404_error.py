@@ -16,7 +16,7 @@ from tap_zendesk import streams, http
 @patch("tap_zendesk.streams.LOGGER.warning")
 @patch("tap_zendesk.streams.Stream.update_bookmark")
 @patch("tap_zendesk.metrics.capture")
-@patch("tap_zendesk.streams.CursorBasedExportStream.get_objects")
+@patch("tap_zendesk.streams.Tickets.get_objects")
 @patch("tap_zendesk.streams.Stream.get_bookmark")
 class TestSkip404Error(unittest.TestCase):
     @patch("tap_zendesk.streams.TicketComments")

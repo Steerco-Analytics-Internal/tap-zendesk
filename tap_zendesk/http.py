@@ -171,11 +171,20 @@ ERROR_CODE_EXCEPTION_MAPPING = {
         "message": "API service is currently unavailable."
     }
 }
+DEFAULT_RETRY_AFTER_SEC = 60
+
+def retry_after_seconds(response):
+    """Seconds Zendesk asks us to wait after a 429, or a safe default when the header is missing."""
+    try:
+        return max(1, int(float(response.headers.get('Retry-After'))))
+    except (TypeError, ValueError):
+        return DEFAULT_RETRY_AFTER_SEC
+
 def is_fatal(exception):
     status_code = exception.response.status_code
 
     if status_code == 429:
-        sleep_time = int(exception.response.headers['Retry-After'])
+        sleep_time = retry_after_seconds(exception.response)
         LOGGER.info("Caught HTTP 429, retrying request in %s seconds", sleep_time)
         sleep(sleep_time)
         return False
@@ -312,36 +321,3 @@ def get_offset_based(url, access_token, request_timeout, **kwargs):
 
         yield response_json
         next_url = response_json.get('next_page')
-
-def get_incremental_export(url, access_token, request_timeout, start_time, params=None):
-    headers = {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-        'Authorization': 'Bearer {}'.format(access_token),
-    }
-
-    base_params = dict(params or {})
-    if isinstance(start_time, int):
-        base_params['start_time'] = start_time
-    else:
-        base_params['start_time'] = int(start_time.timestamp())
-
-    response = call_api(url, request_timeout, params=base_params, headers=headers)
-    response_json = response.json()
-
-    yield response_json
-
-    end_of_stream = response_json.get('end_of_stream')
-
-    while not end_of_stream:
-        cursor = response_json['after_cursor']
-
-        cursor_params = dict(params or {})
-        cursor_params['cursor'] = cursor
-        response = call_api(url, request_timeout, params=cursor_params, headers=headers)
-
-        response_json = response.json()
-
-        yield response_json
-
-        end_of_stream = response_json.get('end_of_stream')
