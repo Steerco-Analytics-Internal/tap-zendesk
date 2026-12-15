@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.9.0
+## 1.11.0
   * Stop calling Zendesk's Incremental APIs, which Zendesk is closing to third-party apps between 2026-12-02 and 2027-01-19. Discovery and every stream now use the list endpoints Zendesk names as replacements.
     * `tickets`: `/api/v2/tickets` with `include=metric_sets`, in place of `/api/v2/incremental/tickets/cursor.json`.
     * `users`: `/api/v2/users`, in place of `/api/v2/incremental/users/cursor.json`.
